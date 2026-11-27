@@ -576,6 +576,9 @@ namespace Unity.Robotics.ROSTCPConnector
             while (m_IncomingMessages.TryDequeue(out data))
             {
                 (string topic, byte[] contents) = data;
+                if (ReaderTimingTrace.IsRecording)
+                    ReaderTimingTrace.Record(ReaderTimingTrace.Kind.Dispatch, 0, 0,
+                        length: contents.Length, queueDepth: m_IncomingMessages.Count, topic: topic, payload: contents);
                 m_LastMessageReceivedRealtime = Time.realtimeSinceStartup;
 
                 if (m_SpecialIncomingMessageHandler != null)
@@ -872,12 +875,17 @@ namespace Unity.Robotics.ROSTCPConnector
 
         static async Task ReaderThread(int readerIdx, NetworkStream networkStream, ConcurrentQueue<Tuple<string, byte[]>> queue, int sleepMilliseconds, CancellationToken token)
         {
+            long messageSequence = 0;
             // First message should be the handshake
-            Tuple<string, byte[]> handshakeContent = await ReadMessageContents(networkStream, sleepMilliseconds, token);
+            Tuple<string, byte[]> handshakeContent = await ReadMessageContents(networkStream, sleepMilliseconds, token, readerIdx, ++messageSequence);
             if (handshakeContent.Item1 == SysCommand.k_SysCommand_Handshake)
             {
                 ROSConnection.m_HasConnectionError = false;
+                if (ReaderTimingTrace.IsRecording)
+                    ReaderTimingTrace.Record(ReaderTimingTrace.Kind.EnqueueBegin, readerIdx, messageSequence, queueDepth: queue.Count);
                 queue.Enqueue(handshakeContent);
+                if (ReaderTimingTrace.IsRecording)
+                    ReaderTimingTrace.Record(ReaderTimingTrace.Kind.EnqueueEnd, readerIdx, messageSequence, queueDepth: queue.Count);
             }
             else
             {
@@ -888,46 +896,65 @@ namespace Unity.Robotics.ROSTCPConnector
             {
                 try
                 {
-                    Tuple<string, byte[]> content = await ReadMessageContents(networkStream, sleepMilliseconds, token);
+                    Tuple<string, byte[]> content = await ReadMessageContents(networkStream, sleepMilliseconds, token, readerIdx, ++messageSequence);
                     ROSConnection.m_HasConnectionError = false;
 
                     if (content.Item1 != "") // ignore keepalive messages
+                    {
+                        if (ReaderTimingTrace.IsRecording)
+                            ReaderTimingTrace.Record(ReaderTimingTrace.Kind.EnqueueBegin, readerIdx, messageSequence, queueDepth: queue.Count);
                         queue.Enqueue(content);
+                        if (ReaderTimingTrace.IsRecording)
+                            ReaderTimingTrace.Record(ReaderTimingTrace.Kind.EnqueueEnd, readerIdx, messageSequence, queueDepth: queue.Count);
+                    }
                 }
                 catch (OperationCanceledException)
                 {
+                    ReaderTimingTrace.Record(ReaderTimingTrace.Kind.Cancelled, readerIdx, messageSequence);
                 }
                 catch (Exception e)
                 {
+                    ReaderTimingTrace.Record(ReaderTimingTrace.Kind.Error, readerIdx, messageSequence);
                     ROSConnection.m_HasConnectionError = true;
                     Debug.Log("Reader " + readerIdx + " exception! " + e);
                 }
             }
         }
 
-        static async Task ReadToByteArray(NetworkStream networkStream, byte[] array, int length, int sleepMilliseconds, CancellationToken token)
+        static async Task ReadToByteArray(NetworkStream networkStream, byte[] array, int length, int sleepMilliseconds, CancellationToken token,
+            int readerIdx, long messageSequence, ReaderTimingTrace.Stage stage)
         {
+            ReaderTimingTrace.Record(ReaderTimingTrace.Kind.StageBegin, readerIdx, messageSequence, stage, length: length);
             int read = 0;
             while (read < length && networkStream.CanRead)
             {
                 while (!token.IsCancellationRequested && !networkStream.DataAvailable)
+                {
+                    ReaderTimingTrace.Record(ReaderTimingTrace.Kind.DelayBegin, readerIdx, messageSequence, stage, read, sleepMilliseconds);
                     await Task.Delay(sleepMilliseconds);
+                    ReaderTimingTrace.Record(ReaderTimingTrace.Kind.DelayEnd, readerIdx, messageSequence, stage, read, sleepMilliseconds);
+                }
 
                 token.ThrowIfCancellationRequested();
+                ReaderTimingTrace.Record(ReaderTimingTrace.Kind.ReadBegin, readerIdx, messageSequence, stage, read, length);
                 read += await networkStream.ReadAsync(array, read, length - read, token);
+                ReaderTimingTrace.Record(ReaderTimingTrace.Kind.ReadEnd, readerIdx, messageSequence, stage, read, length);
             }
 
             if (read < length)
                 throw new SocketException(); // the connection has closed
+            ReaderTimingTrace.Record(ReaderTimingTrace.Kind.StageEnd, readerIdx, messageSequence, stage, read, length);
         }
 
         static byte[] s_FourBytes = new byte[4];
         static byte[] s_TopicScratchSpace = new byte[64];
 
-        static async Task<Tuple<string, byte[]>> ReadMessageContents(NetworkStream networkStream, int sleepMilliseconds, CancellationToken token)
+        static async Task<Tuple<string, byte[]>> ReadMessageContents(NetworkStream networkStream, int sleepMilliseconds, CancellationToken token,
+            int readerIdx, long messageSequence)
         {
+            ReaderTimingTrace.Record(ReaderTimingTrace.Kind.FrameBegin, readerIdx, messageSequence);
             // Get first bytes to determine length of topic name
-            await ReadToByteArray(networkStream, s_FourBytes, 4, sleepMilliseconds, token);
+            await ReadToByteArray(networkStream, s_FourBytes, 4, sleepMilliseconds, token, readerIdx, messageSequence, ReaderTimingTrace.Stage.TopicLength);
             int topicLength = BitConverter.ToInt32(s_FourBytes, 0);
 
             // If our topic buffer isn't large enough, make a larger one (and keep it that size; assume that's the new standard)
@@ -935,14 +962,17 @@ namespace Unity.Robotics.ROSTCPConnector
                 s_TopicScratchSpace = new byte[topicLength];
 
             // Read and convert topic name
-            await ReadToByteArray(networkStream, s_TopicScratchSpace, topicLength, sleepMilliseconds, token);
+            await ReadToByteArray(networkStream, s_TopicScratchSpace, topicLength, sleepMilliseconds, token, readerIdx, messageSequence, ReaderTimingTrace.Stage.Topic);
             string topicName = Encoding.ASCII.GetString(s_TopicScratchSpace, 0, topicLength);
 
-            await ReadToByteArray(networkStream, s_FourBytes, 4, sleepMilliseconds, token);
+            await ReadToByteArray(networkStream, s_FourBytes, 4, sleepMilliseconds, token, readerIdx, messageSequence, ReaderTimingTrace.Stage.PayloadLength);
             int full_message_size = BitConverter.ToInt32(s_FourBytes, 0);
 
             byte[] readBuffer = new byte[full_message_size];
-            await ReadToByteArray(networkStream, readBuffer, full_message_size, sleepMilliseconds, token);
+            await ReadToByteArray(networkStream, readBuffer, full_message_size, sleepMilliseconds, token, readerIdx, messageSequence, ReaderTimingTrace.Stage.Payload);
+
+            ReaderTimingTrace.Record(ReaderTimingTrace.Kind.Decoded, readerIdx, messageSequence,
+                length: readBuffer.Length, topic: topicName, payload: readBuffer);
 
             return Tuple.Create(topicName, readBuffer);
         }
