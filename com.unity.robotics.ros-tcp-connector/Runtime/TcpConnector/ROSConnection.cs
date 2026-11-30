@@ -824,6 +824,8 @@ namespace Unity.Robotics.ROSTCPConnector
 
                         while (outgoingQueue.TryDequeue(out OutgoingMessageSender sendsOutgoingMessages))
                         {
+                            if (client.NoDelay != ReaderTimingTrace.DisableNagle)
+                                client.NoDelay = ReaderTimingTrace.DisableNagle;
                             OutgoingMessageSender.SendToState sendToState = sendsOutgoingMessages.SendInternal(messageSerializer, networkStream);
                             switch (sendToState)
                             {

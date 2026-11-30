@@ -114,6 +114,18 @@ namespace Unity.Robotics.ROSTCPConnector
             messageSerializer.Write(TopicName);
             messageSerializer.SerializeMessageWithLength(message);
             //Send via the stream.
+            if (ReaderTimingTrace.IsRecording &&
+                TopicName.EndsWith("/step_request", System.StringComparison.Ordinal) &&
+                message is RosMessageTypes.Std.Float64MultiArrayMsg request && request.data.Length == 22)
+            {
+                long sequence = (long)request.data[0];
+                ReaderTimingTrace.Record(ReaderTimingTrace.Kind.SocketWriteBegin, 0, sequence,
+                    length: messageSerializer.Length, topic: TopicName);
+                messageSerializer.SendTo(stream);
+                ReaderTimingTrace.Record(ReaderTimingTrace.Kind.SocketWriteEnd, 0, sequence,
+                    length: messageSerializer.Length, topic: TopicName);
+                return;
+            }
             messageSerializer.SendTo(stream);
         }
 

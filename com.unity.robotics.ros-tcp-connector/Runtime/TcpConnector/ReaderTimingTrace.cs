@@ -1,6 +1,8 @@
 using System;
 using System.Diagnostics;
 using System.Threading;
+using System.Globalization;
+using System.IO;
 
 namespace Unity.Robotics.ROSTCPConnector
 {
@@ -10,7 +12,8 @@ namespace Unity.Robotics.ROSTCPConnector
         public enum Kind
         {
             FrameBegin, StageBegin, DelayBegin, DelayEnd, ReadBegin, ReadEnd,
-            StageEnd, Decoded, EnqueueBegin, EnqueueEnd, Dispatch, Cancelled, Error
+            StageEnd, Decoded, EnqueueBegin, EnqueueEnd, Dispatch, Cancelled, Error,
+            SocketWriteBegin, SocketWriteEnd, Publish, Callback, Apply
         }
 
         public enum Stage { Frame, TopicLength, Topic, PayloadLength, Payload }
@@ -56,6 +59,41 @@ namespace Unity.Robotics.ROSTCPConnector
         static readonly object s_Lifecycle = new object();
 
         public static bool IsRecording => Volatile.Read(ref s_Current) != null;
+        public static volatile bool CoalesceWrites;
+        public static volatile bool DisableNagle;
+
+        public static void Configure(bool coalesce, bool noDelay)
+        {
+            CoalesceWrites = coalesce;
+            DisableNagle = noDelay;
+            Start();
+        }
+
+        public static void Mark(string phase, long sequence)
+        {
+            if (!Enum.TryParse(phase, out Kind kind))
+                throw new ArgumentException("Unknown trace phase", nameof(phase));
+            Record(kind, 0, sequence);
+        }
+
+        public static void Export(string path)
+        {
+            var capture = Stop();
+            if (capture == null) return;
+            using (var output = new StreamWriter(path))
+            {
+                output.WriteLine("event,stage,tick,elapsed_ms,reader,message,position,length,queue_depth,topic");
+                for (int i = 0; i < capture.Count; i++)
+                {
+                    var s = capture.Samples[i];
+                    double elapsed = 1000.0 * (s.Tick - capture.StartedTick) / capture.Frequency;
+                    output.WriteLine(FormattableString.Invariant(
+                        $"{s.Event},{s.ReadStage},{s.Tick},{elapsed:R},{s.Reader},{s.Message},{s.Position},{s.Length},{s.QueueDepth},{s.Topic}"));
+                }
+            }
+            File.WriteAllText(path + ".meta", FormattableString.Invariant(
+                $"frequency={capture.Frequency}\ndropped={capture.Dropped}\nstart_utc_ticks={capture.StartedUtcTicks}\n"));
+        }
 
         /// <summary>Allocate a fixed buffer before a diagnostic trial. Does not change connection settings.</summary>
         public static void Start(int capacity = 600000)
