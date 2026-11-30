@@ -930,7 +930,7 @@ namespace Unity.Robotics.ROSTCPConnector
             int read = 0;
             while (read < length && networkStream.CanRead)
             {
-                while (!token.IsCancellationRequested && !networkStream.DataAvailable)
+                while (!ReaderTimingTrace.EventDrivenRead && !token.IsCancellationRequested && !networkStream.DataAvailable)
                 {
                     ReaderTimingTrace.Record(ReaderTimingTrace.Kind.DelayBegin, readerIdx, messageSequence, stage, read, sleepMilliseconds);
                     await Task.Delay(sleepMilliseconds);
@@ -939,7 +939,10 @@ namespace Unity.Robotics.ROSTCPConnector
 
                 token.ThrowIfCancellationRequested();
                 ReaderTimingTrace.Record(ReaderTimingTrace.Kind.ReadBegin, readerIdx, messageSequence, stage, read, length);
-                read += await networkStream.ReadAsync(array, read, length - read, token);
+                int received = await networkStream.ReadAsync(array, read, length - read, token);
+                if (received == 0 && ReaderTimingTrace.EventDrivenRead)
+                    throw new System.IO.EndOfStreamException();
+                read += received;
                 ReaderTimingTrace.Record(ReaderTimingTrace.Kind.ReadEnd, readerIdx, messageSequence, stage, read, length);
             }
 

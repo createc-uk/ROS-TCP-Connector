@@ -62,6 +62,7 @@ namespace Unity.Robotics.ROSTCPConnector
         public static bool IsRecording => Volatile.Read(ref s_Current) != null;
         public static volatile bool CoalesceWrites;
         public static volatile bool DisableNagle;
+        public static volatile bool EventDrivenRead;
 
         public static void Configure(bool coalesce, bool noDelay)
         {
