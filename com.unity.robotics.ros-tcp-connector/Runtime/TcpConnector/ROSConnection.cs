@@ -914,6 +914,12 @@ namespace Unity.Robotics.ROSTCPConnector
                 {
                     ReaderTimingTrace.Record(ReaderTimingTrace.Kind.Cancelled, readerIdx, messageSequence);
                 }
+                catch (System.IO.EndOfStreamException)
+                {
+                    ReaderTimingTrace.Record(ReaderTimingTrace.Kind.Error, readerIdx, messageSequence);
+                    ROSConnection.m_HasConnectionError = true;
+                    break;
+                }
                 catch (Exception e)
                 {
                     ReaderTimingTrace.Record(ReaderTimingTrace.Kind.Error, readerIdx, messageSequence);
