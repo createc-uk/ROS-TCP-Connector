@@ -13,7 +13,7 @@ using System.Linq;
 
 namespace Unity.Robotics.ROSTCPConnector
 {
-    public class ROSConnection : MonoBehaviour
+    public partial class ROSConnection : MonoBehaviour
     {
         public const string k_Version = "v0.7.0";
         public const string k_CompatibleVersionPrefix = "v0.7.";
@@ -90,7 +90,7 @@ namespace Unity.Robotics.ROSTCPConnector
 
         OutgoingMessageQueue m_OutgoingMessageQueue = new OutgoingMessageQueue();
 
-        ConcurrentQueue<Tuple<string, byte[]>> m_IncomingMessages = new ConcurrentQueue<Tuple<string, byte[]>>();
+        IncomingMessageQueue m_IncomingMessages = new IncomingMessageQueue();
         CancellationTokenSource m_ConnectionThreadCancellation;
         public bool HasConnectionThread => m_ConnectionThreadCancellation != null;
 
@@ -186,6 +186,13 @@ namespace Unity.Robotics.ROSTCPConnector
 
         public void Subscribe<T>(string topic, Action<T> callback) where T : Message
         {
+            if (topic.StartsWith("/tuning/worker_01/", StringComparison.Ordinal) &&
+                topic.EndsWith("/step_reply", StringComparison.Ordinal) &&
+                Array.IndexOf(Environment.GetCommandLineArgs(), "--tuning-control-ordered") >= 0)
+            {
+                SetIncomingMessagePolicy(topic, IncomingMessagePolicy.ControlOrdered);
+                EnableIncomingMessageScheduling(0);
+            }
             string rosMessageName = MessageRegistry.GetRosMessageName<T>();
             AddSubscriberInternal(topic, rosMessageName, (Message msg) =>
             {
@@ -572,44 +579,7 @@ namespace Unity.Robotics.ROSTCPConnector
         {
             s_RealTimeSinceStartup = Time.realtimeSinceStartup;
 
-            Tuple<string, byte[]> data;
-            while (m_IncomingMessages.TryDequeue(out data))
-            {
-                (string topic, byte[] contents) = data;
-                if (ReaderTimingTrace.IsRecording)
-                    ReaderTimingTrace.Record(ReaderTimingTrace.Kind.Dispatch, 0, 0,
-                        length: contents.Length, queueDepth: m_IncomingMessages.Count, topic: topic, payload: contents);
-                m_LastMessageReceivedRealtime = Time.realtimeSinceStartup;
-
-                if (m_SpecialIncomingMessageHandler != null)
-                {
-                    m_SpecialIncomingMessageHandler(topic, contents);
-                }
-                else if (topic.StartsWith("__"))
-                {
-                    ReceiveSysCommand(topic, Encoding.UTF8.GetString(contents));
-                }
-                else
-                {
-                    RosTopicState topicInfo = GetTopic(topic);
-                    // if this is null, we have received a message on a topic we've never heard of...!?
-                    // all we can do is ignore it, we don't even know what type it is
-                    if (topicInfo != null)
-                    {
-                        try
-                        {
-                            //Add a try catch so that bad logic from one received message doesn't
-                            //cause the Update method to exit without processing other received messages.
-                            topicInfo.OnMessageReceived(contents);
-                        }
-                        catch (Exception e)
-                        {
-                            Debug.LogException(e);
-                        }
-
-                    }
-                }
-            }
+            ProcessOrderedMessages();
         }
 
         float m_LastTopicsRequestRealtime = -1;
@@ -772,7 +742,7 @@ namespace Unity.Robotics.ROSTCPConnector
             Action<NetworkStream> OnConnectionStartedCallback,
             Action DeregisterAll,
             OutgoingMessageQueue outgoingQueue,
-            ConcurrentQueue<Tuple<string, byte[]>> incomingQueue,
+            IncomingMessageQueue incomingQueue,
             CancellationToken token)
         {
             //Debug.Log("ConnectionThread begins");
@@ -875,7 +845,7 @@ namespace Unity.Robotics.ROSTCPConnector
             }
         }
 
-        static async Task ReaderThread(int readerIdx, NetworkStream networkStream, ConcurrentQueue<Tuple<string, byte[]>> queue, int sleepMilliseconds, CancellationToken token)
+        static async Task ReaderThread(int readerIdx, NetworkStream networkStream, IncomingMessageQueue queue, int sleepMilliseconds, CancellationToken token)
         {
             long messageSequence = 0;
             // First message should be the handshake
@@ -884,16 +854,17 @@ namespace Unity.Robotics.ROSTCPConnector
             {
                 ROSConnection.m_HasConnectionError = false;
                 if (ReaderTimingTrace.IsRecording)
-                    ReaderTimingTrace.Record(ReaderTimingTrace.Kind.EnqueueBegin, readerIdx, messageSequence, queueDepth: queue.Count);
+                    ReaderTimingTrace.Record(ReaderTimingTrace.Kind.EnqueueBegin, readerIdx, messageSequence, queueDepth: queue.ControlCount + queue.OrderedCount);
                 queue.Enqueue(handshakeContent);
                 if (ReaderTimingTrace.IsRecording)
-                    ReaderTimingTrace.Record(ReaderTimingTrace.Kind.EnqueueEnd, readerIdx, messageSequence, queueDepth: queue.Count);
+                    ReaderTimingTrace.Record(ReaderTimingTrace.Kind.EnqueueEnd, readerIdx, messageSequence, queueDepth: queue.ControlCount + queue.OrderedCount);
             }
             else
             {
                 Debug.LogError($"Invalid ROS-TCP-Endpoint version detected: 0.6.0 or older. Expected: {k_Version}.");
             }
 
+            bool servicePayloadExpected = false;
             while (!token.IsCancellationRequested)
             {
                 try
@@ -904,10 +875,13 @@ namespace Unity.Robotics.ROSTCPConnector
                     if (content.Item1 != "") // ignore keepalive messages
                     {
                         if (ReaderTimingTrace.IsRecording)
-                            ReaderTimingTrace.Record(ReaderTimingTrace.Kind.EnqueueBegin, readerIdx, messageSequence, queueDepth: queue.Count);
-                        queue.Enqueue(content);
+                            ReaderTimingTrace.Record(ReaderTimingTrace.Kind.EnqueueBegin, readerIdx, messageSequence, queueDepth: queue.ControlCount + queue.OrderedCount);
+                        queue.Enqueue(content, servicePayloadExpected);
+                        servicePayloadExpected = !servicePayloadExpected &&
+                            (content.Item1 == SysCommand.k_SysCommand_ServiceRequest ||
+                             content.Item1 == SysCommand.k_SysCommand_ServiceResponse);
                         if (ReaderTimingTrace.IsRecording)
-                            ReaderTimingTrace.Record(ReaderTimingTrace.Kind.EnqueueEnd, readerIdx, messageSequence, queueDepth: queue.Count);
+                            ReaderTimingTrace.Record(ReaderTimingTrace.Kind.EnqueueEnd, readerIdx, messageSequence, queueDepth: queue.ControlCount + queue.OrderedCount);
                     }
                 }
                 catch (OperationCanceledException)
