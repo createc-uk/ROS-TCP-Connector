@@ -121,12 +121,23 @@ namespace Unity.Robotics.ROSTCPConnector
                 long sequence = (long)request.data[0];
                 ReaderTimingTrace.Record(ReaderTimingTrace.Kind.SocketWriteBegin, 0, sequence,
                     length: messageSerializer.Length, topic: TopicName);
-                messageSerializer.SendTo(stream);
+                SendFrame(messageSerializer, stream);
                 ReaderTimingTrace.Record(ReaderTimingTrace.Kind.SocketWriteEnd, 0, sequence,
                     length: messageSerializer.Length, topic: TopicName);
                 return;
             }
-            messageSerializer.SendTo(stream);
+            SendFrame(messageSerializer, stream);
+        }
+
+        static void SendFrame(MessageSerializer serializer, Stream stream)
+        {
+            if (!ReaderTimingTrace.CoalesceWrites)
+            {
+                serializer.SendTo(stream);
+                return;
+            }
+            byte[] frame = serializer.GetBytes();
+            stream.Write(frame, 0, frame.Length);
         }
 
         public void PrepareLatchMessage()

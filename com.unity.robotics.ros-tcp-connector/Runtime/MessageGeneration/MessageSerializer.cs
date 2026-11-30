@@ -91,12 +91,6 @@ namespace Unity.Robotics.ROSTCPConnector.MessageGeneration
 
         public void SendTo(System.IO.Stream stream)
         {
-            if (ReaderTimingTrace.CoalesceWrites)
-            {
-                byte[] frame = GetBytes();
-                stream.Write(frame, 0, frame.Length);
-                return;
-            }
             foreach (byte[] statement in m_ListOfSerializations)
                 stream.Write(statement, 0, statement.Length);
         }
