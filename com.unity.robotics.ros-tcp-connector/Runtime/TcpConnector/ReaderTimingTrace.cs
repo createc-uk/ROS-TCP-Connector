@@ -13,7 +13,7 @@ namespace Unity.Robotics.ROSTCPConnector
         {
             FrameBegin, StageBegin, DelayBegin, DelayEnd, ReadBegin, ReadEnd,
             StageEnd, Decoded, EnqueueBegin, EnqueueEnd, Dispatch, Cancelled, Error,
-            SocketWriteBegin, SocketWriteEnd, Publish, Callback, Apply
+            SocketWriteBegin, SocketWriteEnd, Publish, Callback, Apply, TrialEnd
         }
 
         public enum Stage { Frame, TopicLength, Topic, PayloadLength, Payload }
@@ -43,17 +43,24 @@ namespace Unity.Robotics.ROSTCPConnector
             public long StartedUtcTicks { get; internal set; }
             public long StoppedTick { get; internal set; }
             public long Frequency { get; internal set; }
+            internal int First { get; set; }
         }
 
         sealed class Session
         {
             public readonly Sample[] Samples;
+            public readonly bool Rolling;
+            public readonly object WriteGate = new object();
             public readonly long StartedTick = Stopwatch.GetTimestamp();
             public readonly long StartedUtcTicks = DateTime.UtcNow.Ticks;
             public long Next;
             public int Writers;
             public volatile bool Enabled = true;
-            public Session(int capacity) { Samples = new Sample[capacity]; }
+            public Session(int capacity, bool rolling)
+            {
+                Samples = new Sample[capacity];
+                Rolling = rolling;
+            }
         }
 
         static Session s_Current;
@@ -68,7 +75,8 @@ namespace Unity.Robotics.ROSTCPConnector
         {
             CoalesceWrites = coalesce;
             DisableNagle = noDelay;
-            Start();
+            bool rolling = Array.IndexOf(Environment.GetCommandLineArgs(), "--tuning-hold-trace") >= 0;
+            Start(rolling ? 262144 : 600000, rolling);
         }
 
         public static void Mark(string phase, long sequence)
@@ -80,14 +88,42 @@ namespace Unity.Robotics.ROSTCPConnector
 
         public static void Export(string path)
         {
+            var session = Volatile.Read(ref s_Current);
+            if (session != null && session.Rolling)
+            {
+                Mark(nameof(Kind.TrialEnd), -1);
+                ExportTail(path, session);
+                return;
+            }
             var capture = Stop();
             if (capture == null) return;
+            WriteCapture(path, capture);
+        }
+
+        static async void ExportTail(string path, Session session)
+        {
+            try
+            {
+                await System.Threading.Tasks.Task.Delay(2000).ConfigureAwait(false);
+                var capture = StopSession(session);
+                if (capture != null)
+                    WriteCapture(path, capture);
+                File.WriteAllText(path + ".ready", "complete");
+            }
+            catch (Exception error)
+            {
+                File.WriteAllText(path + ".ready", error.ToString());
+            }
+        }
+
+        static void WriteCapture(string path, Capture capture)
+        {
             using (var output = new StreamWriter(path))
             {
                 output.WriteLine("event,stage,tick,elapsed_ms,reader,message,position,length,queue_depth,topic,sequence");
                 for (int i = 0; i < capture.Count; i++)
                 {
-                    var s = capture.Samples[i];
+                    var s = capture.Samples[(capture.First + i) % capture.Samples.Length];
                     double elapsed = 1000.0 * (s.Tick - capture.StartedTick) / capture.Frequency;
                     output.WriteLine(FormattableString.Invariant(
                         $"{s.Event},{s.ReadStage},{s.Tick},{elapsed:R},{s.Reader},{s.Message},{s.Position},{s.Length},{s.QueueDepth},{s.Topic},{s.Sequence}"));
@@ -98,7 +134,9 @@ namespace Unity.Robotics.ROSTCPConnector
         }
 
         /// <summary>Allocate a fixed buffer before a diagnostic trial. Does not change connection settings.</summary>
-        public static void Start(int capacity = 600000)
+        public static void Start(int capacity = 600000) => Start(capacity, false);
+
+        static void Start(int capacity, bool rolling)
         {
             if (capacity < 1 || capacity > 2000000)
                 throw new ArgumentOutOfRangeException(nameof(capacity));
@@ -106,15 +144,19 @@ namespace Unity.Robotics.ROSTCPConnector
             {
                 if (s_Current != null)
                     throw new InvalidOperationException("A reader trace is already active.");
-                Volatile.Write(ref s_Current, new Session(capacity));
+                Volatile.Write(ref s_Current, new Session(capacity, rolling));
             }
         }
 
         /// <summary>Stop collection and return the owned buffer for export outside active control.</summary>
-        public static Capture Stop()
+        public static Capture Stop() => StopSession(null);
+
+        static Capture StopSession(Session expected)
         {
             lock (s_Lifecycle)
             {
+                if (expected != null && !ReferenceEquals(expected, s_Current))
+                    return null;
                 var session = Interlocked.Exchange(ref s_Current, null);
                 if (session == null)
                     return null;
@@ -126,6 +168,8 @@ namespace Unity.Robotics.ROSTCPConnector
                 {
                     Samples = session.Samples,
                     Count = (int)Math.Min(session.Next, session.Samples.Length),
+                    First = session.Rolling && session.Next > session.Samples.Length
+                        ? (int)(session.Next % session.Samples.Length) : 0,
                     Dropped = Math.Max(0, session.Next - session.Samples.Length),
                     StartedTick = session.StartedTick,
                     StartedUtcTicks = session.StartedUtcTicks,
@@ -146,10 +190,10 @@ namespace Unity.Robotics.ROSTCPConnector
             {
                 if (!session.Enabled)
                     return;
-                long tick = Stopwatch.GetTimestamp();
-                long index = Interlocked.Increment(ref session.Next) - 1;
-                if (index >= session.Samples.Length)
+                long fixedIndex = session.Rolling ? -1 : Interlocked.Increment(ref session.Next) - 1;
+                if (!session.Rolling && fixedIndex >= session.Samples.Length)
                     return;
+                long tick = Stopwatch.GetTimestamp();
                 ulong hash = 0;
                 if (payload != null)
                 {
@@ -160,7 +204,7 @@ namespace Unity.Robotics.ROSTCPConnector
                             hash = (hash ^ payload[i]) * 1099511628211;
                     }
                 }
-                session.Samples[index] = new Sample
+                var sample = new Sample
                 {
                     Tick = tick, Message = message, Reader = reader,
                     Thread = Thread.CurrentThread.ManagedThreadId, Event = kind, ReadStage = stage,
@@ -170,6 +214,15 @@ namespace Unity.Robotics.ROSTCPConnector
                         topic != null && topic.EndsWith("/step_reply", StringComparison.Ordinal)
                         ? (long)BitConverter.ToDouble(payload, payload.Length - 112) : -1
                 };
+                if (session.Rolling)
+                {
+                    lock (session.WriteGate)
+                        session.Samples[(int)(session.Next++ % session.Samples.Length)] = sample;
+                }
+                else
+                {
+                    session.Samples[fixedIndex] = sample;
+                }
             }
             finally
             {
