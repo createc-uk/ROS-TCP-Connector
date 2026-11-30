@@ -31,6 +31,7 @@ namespace Unity.Robotics.ROSTCPConnector
             public int QueueDepth;
             public ulong Tail48Hash;
             public string Topic;
+            public long Sequence;
         }
 
         public sealed class Capture
@@ -82,13 +83,13 @@ namespace Unity.Robotics.ROSTCPConnector
             if (capture == null) return;
             using (var output = new StreamWriter(path))
             {
-                output.WriteLine("event,stage,tick,elapsed_ms,reader,message,position,length,queue_depth,topic");
+                output.WriteLine("event,stage,tick,elapsed_ms,reader,message,position,length,queue_depth,topic,sequence");
                 for (int i = 0; i < capture.Count; i++)
                 {
                     var s = capture.Samples[i];
                     double elapsed = 1000.0 * (s.Tick - capture.StartedTick) / capture.Frequency;
                     output.WriteLine(FormattableString.Invariant(
-                        $"{s.Event},{s.ReadStage},{s.Tick},{elapsed:R},{s.Reader},{s.Message},{s.Position},{s.Length},{s.QueueDepth},{s.Topic}"));
+                        $"{s.Event},{s.ReadStage},{s.Tick},{elapsed:R},{s.Reader},{s.Message},{s.Position},{s.Length},{s.QueueDepth},{s.Topic},{s.Sequence}"));
                 }
             }
             File.WriteAllText(path + ".meta", FormattableString.Invariant(
@@ -163,7 +164,10 @@ namespace Unity.Robotics.ROSTCPConnector
                     Tick = tick, Message = message, Reader = reader,
                     Thread = Thread.CurrentThread.ManagedThreadId, Event = kind, ReadStage = stage,
                     Position = position, Length = length, QueueDepth = queueDepth, Topic = topic,
-                    Tail48Hash = hash
+                    Tail48Hash = hash,
+                    Sequence = payload != null && payload.Length >= 112 &&
+                        topic != null && topic.EndsWith("/step_reply", StringComparison.Ordinal)
+                        ? (long)BitConverter.ToDouble(payload, payload.Length - 112) : -1
                 };
             }
             finally
