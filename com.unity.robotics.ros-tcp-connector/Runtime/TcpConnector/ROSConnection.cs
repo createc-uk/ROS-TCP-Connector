@@ -92,6 +92,23 @@ namespace Unity.Robotics.ROSTCPConnector
 
         ConcurrentQueue<Tuple<string, byte[]>> m_IncomingMessages = new ConcurrentQueue<Tuple<string, byte[]>>();
         CancellationTokenSource m_ConnectionThreadCancellation;
+        private Func<string, byte[], bool> m_SocketFrameHandler;
+
+        /// <summary>
+        /// Registers a handler for complete topic frames on the socket reader thread.
+        /// Return true to consume a frame. Return false to dispatch it through Update as usual.
+        /// The handler must not call Unity APIs that require the main thread.
+        /// </summary>
+        public void SetSocketFrameHandler(Func<string, byte[], bool> handler)
+        {
+            Volatile.Write(ref m_SocketFrameHandler, handler);
+        }
+
+        public void ClearSocketFrameHandler(Func<string, byte[], bool> handler)
+        {
+            Interlocked.CompareExchange(ref m_SocketFrameHandler, null, handler);
+        }
+
         public bool HasConnectionThread => m_ConnectionThreadCancellation != null;
 
         static bool m_HasConnectionError = false;
@@ -763,7 +780,7 @@ namespace Unity.Robotics.ROSTCPConnector
             }
         }
 
-        static async Task ConnectionThread(
+        async Task ConnectionThread(
             string rosIPAddress,
             int rosPort,
             float networkTimeoutSeconds,
@@ -875,7 +892,7 @@ namespace Unity.Robotics.ROSTCPConnector
             }
         }
 
-        static async Task ReaderThread(int readerIdx, NetworkStream networkStream, ConcurrentQueue<Tuple<string, byte[]>> queue, int sleepMilliseconds, CancellationToken token)
+        async Task ReaderThread(int readerIdx, NetworkStream networkStream, ConcurrentQueue<Tuple<string, byte[]>> queue, int sleepMilliseconds, CancellationToken token)
         {
             long messageSequence = 0;
             // First message should be the handshake
@@ -900,6 +917,12 @@ namespace Unity.Robotics.ROSTCPConnector
                 {
                     Tuple<string, byte[]> content = await ReadMessageContents(networkStream, sleepMilliseconds, token, readerIdx, ++messageSequence);
                     ROSConnection.m_HasConnectionError = false;
+
+                    var handler = Volatile.Read(ref m_SocketFrameHandler);
+                    if (handler != null && !string.IsNullOrEmpty(content.Item1) &&
+                        !content.Item1.StartsWith("__", StringComparison.Ordinal) &&
+                        handler(content.Item1, content.Item2))
+                        continue;
 
                     if (content.Item1 != "") // ignore keepalive messages
                     {
