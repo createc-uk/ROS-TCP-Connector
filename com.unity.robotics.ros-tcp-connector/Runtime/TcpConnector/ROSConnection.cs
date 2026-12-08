@@ -92,6 +92,16 @@ namespace Unity.Robotics.ROSTCPConnector
 
         ConcurrentQueue<Tuple<string, byte[]>> m_IncomingMessages = new ConcurrentQueue<Tuple<string, byte[]>>();
         CancellationTokenSource m_ConnectionThreadCancellation;
+        private readonly ConcurrentDictionary<string, Action<byte[]>> m_SocketTopicHandlers =
+            new ConcurrentDictionary<string, Action<byte[]>>(StringComparer.Ordinal);
+
+        /// <summary>Consumes one topic on the socket reader thread. The handler must avoid Unity main-thread APIs.</summary>
+        public bool TryRegisterSocketTopicHandler(string topic, Action<byte[]> handler)
+            => m_SocketTopicHandlers.TryAdd(topic, handler);
+
+        public void UnregisterSocketTopicHandler(string topic, Action<byte[]> handler)
+            => ((ICollection<KeyValuePair<string, Action<byte[]>>>)m_SocketTopicHandlers)
+                .Remove(new KeyValuePair<string, Action<byte[]>>(topic, handler));
         private Func<string, byte[], bool> m_SocketFrameHandler;
 
         /// <summary>
@@ -917,6 +927,12 @@ namespace Unity.Robotics.ROSTCPConnector
                 {
                     Tuple<string, byte[]> content = await ReadMessageContents(networkStream, sleepMilliseconds, token, readerIdx, ++messageSequence);
                     ROSConnection.m_HasConnectionError = false;
+
+                    if (m_SocketTopicHandlers.TryGetValue(content.Item1, out var topicHandler))
+                    {
+                        topicHandler(content.Item2);
+                        continue;
+                    }
 
                     var handler = Volatile.Read(ref m_SocketFrameHandler);
                     if (handler != null && !string.IsNullOrEmpty(content.Item1) &&
